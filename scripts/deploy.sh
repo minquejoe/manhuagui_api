@@ -50,6 +50,22 @@ if ! command -v systemctl >/dev/null 2>&1; then
   exit 1
 fi
 
+# ---------- duplicate service definition check ----------
+# Only ONE service definition may manage the api: running both a system-level
+# and a user-level manhuagui.service starts two instances (SO_REUSEPORT splits
+# requests between them), which caused duplicate "orphan" processes before.
+if [ "$MODE" = user ] && [ -f /etc/systemd/system/manhuagui.service ]; then
+  echo "error: a system-level manhuagui.service already exists (installed by 'sudo scripts/deploy.sh')." >&2
+  echo "       Running both a system and a user service starts two API instances." >&2
+  echo "       Use 'sudo scripts/deploy.sh' instead, or remove the system one first:" >&2
+  echo "         sudo systemctl disable --now manhuagui && sudo rm /etc/systemd/system/manhuagui.service" >&2
+  exit 1
+fi
+if [ "$MODE" = system ] && [ -f "$HOME/.config/systemd/user/manhuagui.service" ]; then
+  echo "warning: a user-level manhuagui.service exists; disable it to avoid duplicate instances:" >&2
+  echo "  systemctl --user disable --now manhuagui" >&2
+fi
+
 # ---------- target user / install dir ----------
 if [ "$(id -u)" = 0 ]; then
   RUN_USER="${SUDO_USER:-root}"

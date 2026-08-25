@@ -76,7 +76,17 @@ type ProxyConfig struct {
 	// alive node is measured against probe-url (xray observatory) and these
 	// extra urls (temporarily selected via the balancer override API); the
 	// node with the lowest combined latency is then pinned as the proxy node.
+	// The manager's own probes send a browser user agent and the manhuagui
+	// referer, so https://www.manhuagui.com/ works here even though the site's
+	// WAF rejects the headerless xray observatory probe.
 	ProbeExtraURLs []string `yaml:"probe-extra-urls"`
+
+	// PinNode controls node stability: "auto" (default) pins the best node
+	// measured at startup / after each subscription refresh and only switches
+	// when that node dies; a node name or tag (e.g. "乌克兰A01" or "node-35")
+	// pins that specific node; empty string keeps the old behavior of
+	// re-selecting every probe-interval.
+	PinNode string `yaml:"pin-node" default:"auto"`
 
 	// ImageHosts is the whitelist of image CDN hosts allowed to be fetched
 	// through GET /v1/image/proxy (SSRF protection). Defaults to hamreus.com

@@ -36,6 +36,10 @@ const (
 	defaultXrayVersion = "v26.3.27"
 	xrayReleaseURL     = "https://github.com/XTLS/Xray-core/releases/download/%s/Xray-linux-%s.zip"
 	xrayLatestAPI      = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
+
+	// maxMeasureCandidates limits how many nodes are serially re-measured in
+	// one selection round, so the manager loop never blocks for minutes.
+	maxMeasureCandidates = 10
 )
 
 var (
@@ -78,6 +82,8 @@ type Manager struct {
 
 	selectMu sync.Mutex // serializes selectBestNode rounds (initial + ticker)
 
+	reselectCh chan struct{} // buffered trigger: re-select the node (pin died / refreshed)
+
 	stopCh chan struct{}
 	wg     sync.WaitGroup // loop goroutine
 	scanWg sync.WaitGroup // log scanner goroutines
@@ -88,10 +94,11 @@ func NewManager(cfg *config.ProxyConfig, logger *logrus.Logger) *Manager {
 		cfg = &config.ProxyConfig{}
 	}
 	return &Manager{
-		cfg:       cfg,
-		logger:    logger,
-		latency:   make(map[string]int64),
-		nodeNames: make(map[string]string),
+		cfg:        cfg,
+		logger:     logger,
+		latency:    make(map[string]int64),
+		nodeNames:  make(map[string]string),
+		reselectCh: make(chan struct{}, 1),
 	}
 }
 
@@ -146,6 +153,7 @@ func (m *Manager) loop() {
 		m.selectBestNode()
 	})
 
+	pinned := m.cfg.PinNode != "" // pinned mode: keep the node stable
 	for {
 		select {
 		case <-m.stopCh:
@@ -154,6 +162,14 @@ func (m *Manager) loop() {
 			m.refresh()
 		case <-probeTicker.C:
 			m.report()
+			if !pinned {
+				// legacy mode: re-select every probe interval
+				m.selectMu.Lock()
+				m.selectBestNode()
+				m.selectMu.Unlock()
+			}
+		case <-m.reselectCh:
+			// pinned mode: current node died or subscription refreshed
 			m.selectMu.Lock()
 			m.selectBestNode()
 			m.selectMu.Unlock()
@@ -169,9 +185,17 @@ func (m *Manager) healCheck() {
 	m.mu.RLock()
 	nodeCount, lastRefresh, alive := m.nodeCount, m.lastRefresh, len(m.latency)
 	m.mu.RUnlock()
-	if nodeCount > 0 && alive == 0 && time.Since(lastRefresh) > 2*time.Minute {
+	if nodeCount > 0 && alive == 0 && time.Since(lastRefresh) > 10*time.Minute {
 		m.logger.Warnf("[xray] all %d nodes are dead, refreshing subscription now", nodeCount)
 		m.refresh()
+	}
+}
+
+// triggerReselect requests a node re-selection without blocking.
+func (m *Manager) triggerReselect() {
+	select {
+	case m.reselectCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -263,6 +287,8 @@ func (m *Manager) refresh() {
 		return
 	}
 	m.logger.Infof("[xray] xray started with %d nodes, probing %s every %ds", len(nodes), m.cfg.ProbeURL, m.cfg.ProbeInterval)
+	// re-select the pinned node after every subscription refresh
+	m.triggerReselect()
 }
 
 // report logs the currently pinned/selected node and the probe latencies.
@@ -351,6 +377,33 @@ func (m *Manager) selectBestNode() {
 		return
 	}
 
+	// measure only the fastest candidates: the extra probes run serially
+	// (each overrides the balancer), so measuring every node would block the
+	// manager loop for minutes
+	sort.Slice(tags, func(i, j int) bool { return latency[tags[i]] < latency[tags[j]] })
+	if len(tags) > maxMeasureCandidates {
+		tags = tags[:maxMeasureCandidates]
+	}
+
+	// pin-node mode: if the configured node name/tag is alive, pin it directly
+	// without re-measuring everything
+	if pin := strings.TrimSpace(m.cfg.PinNode); pin != "" && pin != "auto" {
+		for _, tag := range tags {
+			if tag == pin || names[tag] == pin {
+				if err := m.overrideBalancer(tag); err != nil {
+					m.logger.Errorf("[xray] failed to pin node %s: %v", displayName(tag, names[tag]), err)
+					return
+				}
+				m.mu.Lock()
+				m.currentTag = tag
+				m.mu.Unlock()
+				m.logger.Infof("[xray] pinned configured node %s", displayName(tag, names[tag]))
+				return
+			}
+		}
+		m.logger.Warnf("[xray] configured node %q not alive, falling back to measured selection", pin)
+	}
+
 	type score struct {
 		tag     string
 		name    string
@@ -401,14 +454,16 @@ func (m *Manager) selectBestNode() {
 	}
 	parts := make([]string, 0, len(top))
 	for _, s := range top {
-		parts = append(parts, fmt.Sprintf("%s %dms(manhuagui)+%dms(extra)=%dms", displayName(s.tag, s.name), s.primary, s.extra, s.total))
+		parts = append(parts, fmt.Sprintf("%s %dms(probe)+%dms(extra)=%dms", displayName(s.tag, s.name), s.primary, s.extra, s.total))
 	}
 	m.logger.Infof("[xray] pinned node %s | %s", displayName(best.tag, best.name), strings.Join(parts, ", "))
 }
 
 // measureViaNode temporarily pins the balancer to the given node and times an
-// HTTP GET to the target url through the local socks proxy. Returns the
-// latency in ms and whether the request succeeded.
+// HTTP GET to the target url through the local socks proxy. The request carries
+// a browser user agent and the manhuagui referer, because the site's WAF
+// rejects headerless probes. Returns the latency in ms and whether the request
+// succeeded.
 func (m *Manager) measureViaNode(tag, rawURL string) (int64, bool) {
 	if err := m.overrideBalancer(tag); err != nil {
 		return 0, false
@@ -416,10 +471,16 @@ func (m *Manager) measureViaNode(tag, rawURL string) (int64, bool) {
 	proxyURL, _ := url.Parse("socks5://" + m.SocksAddr())
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   10 * time.Second,
+		Timeout:   5 * time.Second,
 	}
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("User-Agent", static.USER_AGENT)
+	req.Header.Set("Referer", static.REFERER)
 	start := time.Now()
-	resp, err := client.Get(rawURL)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, false
 	}
@@ -544,7 +605,12 @@ func (m *Manager) scanLog(r io.Reader) {
 		if mm := deadRe.FindStringSubmatch(line); mm != nil {
 			m.mu.Lock()
 			delete(m.latency, mm[1])
+			deadTag, current := mm[1], m.currentTag
 			m.mu.Unlock()
+			// pinned mode: when the pinned node dies, re-select immediately
+			if deadTag == current && current != "" {
+				m.triggerReselect()
+			}
 		}
 	}
 }

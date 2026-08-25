@@ -35,11 +35,15 @@ proxy:
   subscriptions:         # v2ray-style subscription urls (base64 or plaintext)
     - https://example.com/sub?token=YOUR_TOKEN
   refresh-interval: 86400 # seconds: re-fetch the subscription and restart xray if nodes changed (24h)
-  probe-interval: 3600    # seconds: re-measure every node's latency and re-select the best node (1h)
-  probe-url: https://www.manhuagui.com/
-  probe-extra-urls:       # extra latency targets measured per node each round (combined with probe-url)
-    - https://i.hamreus.com/        # chapter images CDN
-    - https://cf.mhgui.com/         # covers CDN
+  probe-interval: 1800    # seconds: re-measure every node's latency and re-select the best node (30min)
+  probe-url: https://i.hamreus.com/   # observatory probe target: use the image CDN, because
+                                      # www.manhuagui.com's WAF rejects the headerless probe
+  probe-extra-urls:       # per-node extra latency targets (measured with browser UA + referer)
+    - https://www.manhuagui.com/   # manga site, reachable with referer
+    - https://cf.mhgui.com/        # covers CDN
+  pin-node: auto          # "auto": pin the best node and only switch when it dies;
+                          # or a node name/tag to pin a specific one; "" = re-select every round
+
   hosts:                 # hosts routed through the proxy; "." prefix matches subdomains
     - manhuagui.com
     - .manhuagui.com
