@@ -71,6 +71,7 @@ type Manager struct {
 
 	mu          sync.RWMutex
 	cmd         *exec.Cmd
+	logDone     chan struct{} // stops the xray log follower
 	ready       bool
 	configHash  string
 	latency     map[string]int64  // tag -> latest measured latency in ms
@@ -180,12 +181,23 @@ func (m *Manager) loop() {
 }
 
 // healCheck refreshes the subscription when every node is dead, but is
-// rate-limited to avoid hammering the subscription server.
+// rate-limited to avoid hammering the subscription server. Before refreshing,
+// it asks the xray balancer directly: if xray still selects a node, the
+// observatory data is fine and only our log parsing is missing results, so no
+// subscription refresh is needed.
 func (m *Manager) healCheck() {
 	m.mu.RLock()
 	nodeCount, lastRefresh, alive := m.nodeCount, m.lastRefresh, len(m.latency)
 	m.mu.RUnlock()
-	if nodeCount > 0 && alive == 0 && time.Since(lastRefresh) > 10*time.Minute {
+	if nodeCount == 0 || alive > 0 {
+		return
+	}
+	if tag, err := m.queryBalancer(); err == nil && tag != "" {
+		m.logger.Warnf("[xray] no probe results parsed but the balancer selects %s, skipping subscription refresh", tag)
+		m.triggerReselect()
+		return
+	}
+	if time.Since(lastRefresh) > 10*time.Minute {
 		m.logger.Warnf("[xray] all %d nodes are dead, refreshing subscription now", nodeCount)
 		m.refresh()
 	}
@@ -514,33 +526,67 @@ func displayName(tag, name string) string {
 
 func (m *Manager) restartXray() error {
 	m.stopXray()
+
+	// xray logs go to a file instead of a pipe: a stuck log reader can never
+	// block xray, the log stays available for debugging, and the follower is
+	// restarted together with every xray restart.
+	logPath := m.cfg.XrayLog
+	if logPath == "" {
+		logPath = filepath.Join(filepath.Dir(m.cfg.XrayConfig), "xray.log")
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("failed to open xray log %s: %w", logPath, err)
+	}
 	cmd := exec.Command(m.cfg.XrayBin, "run", "-c", m.cfg.XrayConfig)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
 		return err
 	}
+	_ = logFile.Close() // the child process owns the fd now
+
+	logDone := make(chan struct{})
 	m.mu.Lock()
 	m.cmd = cmd
+	m.logDone = logDone
 	m.mu.Unlock()
 
-	m.scanWg.Add(2)
+	m.scanWg.Add(1)
 	go func() {
 		defer m.scanWg.Done()
-		m.scanLog(stdout)
-	}()
-	go func() {
-		defer m.scanWg.Done()
-		m.scanLog(stderr)
+		m.tailXrayLog(logPath, logDone)
 	}()
 	m.waitPort()
 	return nil
+}
+
+// tailXrayLog follows the xray log file and parses observatory probe results.
+func (m *Manager) tailXrayLog(path string, done <-chan struct{}) {
+	f, err := os.Open(path)
+	if err != nil {
+		m.logger.Errorf("[xray] failed to open xray log %s: %v", path, err)
+		return
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-done:
+			return
+		default:
+		}
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			m.parseProbeLine(strings.TrimRight(line, "\r\n"))
+		}
+		if err != nil {
+			time.Sleep(200 * time.Millisecond) // wait for more output
+		}
+	}
 }
 
 func (m *Manager) stopXray() {
@@ -548,6 +594,10 @@ func (m *Manager) stopXray() {
 	cmd := m.cmd
 	m.cmd = nil
 	m.ready = false
+	if m.logDone != nil {
+		close(m.logDone)
+		m.logDone = nil
+	}
 	m.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -586,31 +636,27 @@ func (m *Manager) waitPort() {
 }
 
 // scanLog parses xray's stdout/stderr for observatory probe results.
-func (m *Manager) scanLog(r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if mm := aliveRe.FindStringSubmatch(line); mm != nil {
-			sec, err := strconv.ParseFloat(mm[2], 64)
-			if err != nil {
-				continue
-			}
-			ms := int64(sec * 1000)
-			m.mu.Lock()
-			m.latency[mm[1]] = ms
-			m.mu.Unlock()
-			continue
+// parseProbeLine parses one xray log line for observatory probe results.
+func (m *Manager) parseProbeLine(line string) {
+	if mm := aliveRe.FindStringSubmatch(line); mm != nil {
+		sec, err := strconv.ParseFloat(mm[2], 64)
+		if err != nil {
+			return
 		}
-		if mm := deadRe.FindStringSubmatch(line); mm != nil {
-			m.mu.Lock()
-			delete(m.latency, mm[1])
-			deadTag, current := mm[1], m.currentTag
-			m.mu.Unlock()
-			// pinned mode: when the pinned node dies, re-select immediately
-			if deadTag == current && current != "" {
-				m.triggerReselect()
-			}
+		ms := int64(sec * 1000)
+		m.mu.Lock()
+		m.latency[mm[1]] = ms
+		m.mu.Unlock()
+		return
+	}
+	if mm := deadRe.FindStringSubmatch(line); mm != nil {
+		m.mu.Lock()
+		delete(m.latency, mm[1])
+		deadTag, current := mm[1], m.currentTag
+		m.mu.Unlock()
+		// pinned mode: when the pinned node dies, re-select immediately
+		if deadTag == current && current != "" {
+			m.triggerReselect()
 		}
 	}
 }

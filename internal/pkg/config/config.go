@@ -60,6 +60,7 @@ type ProxyConfig struct {
 	XrayVersion string `yaml:"xray-version"`                // optional pinned xray release tag, e.g. v26.3.27
 	XrayBin     string `yaml:"xray-bin"     default:"./bin/xray"`
 	XrayConfig  string `yaml:"xray-config"  default:"./xray/config.json"`
+	XrayLog     string `yaml:"xray-log"` // xray log file (default: <xray-config dir>/xray.log)
 
 	SocksPort uint16 `yaml:"xray-socks-port" default:"10808" validate:"omitempty,gt=0"`
 	HttpPort  uint16 `yaml:"xray-http-port"  default:"10809" validate:"omitempty,gt=0"`
