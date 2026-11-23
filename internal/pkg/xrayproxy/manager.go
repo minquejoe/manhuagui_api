@@ -49,17 +49,20 @@ var (
 
 // Status is a snapshot of the proxy manager state, exposed via GET /v1/proxy/status.
 type Status struct {
-	Enabled         bool      `json:"enabled"`
-	Ready           bool      `json:"ready"`
-	NodeCount       int       `json:"node_count"`
-	CurrentTag      string    `json:"current_tag,omitempty"`
-	CurrentNode     string    `json:"current_node,omitempty"`
-	CurrentLatency  int64     `json:"current_latency_ms,omitempty"`
-	LastUpdated     time.Time `json:"last_updated,omitempty"`
-	RefreshInterval uint64    `json:"refresh_interval_seconds"`
-	ProbeInterval   uint64    `json:"probe_interval_seconds"`
-	ProbeURL        string    `json:"probe_url"`
-	Subscriptions   []string  `json:"subscriptions"`
+	Enabled         bool          `json:"enabled"`
+	Ready           bool          `json:"ready"`
+	NodeCount       int           `json:"node_count"`
+	CurrentTag      string        `json:"current_tag,omitempty"`
+	CurrentNode     string        `json:"current_node,omitempty"`
+	CurrentLatency  int64         `json:"current_latency_ms,omitempty"`
+	Candidates      []string      `json:"candidates,omitempty"`
+	Benched         []BenchedNode `json:"benched,omitempty"`
+	ImageCDN        *ImageCDN     `json:"image_cdn,omitempty"`
+	LastUpdated     time.Time     `json:"last_updated,omitempty"`
+	RefreshInterval uint64        `json:"refresh_interval_seconds"`
+	ProbeInterval   uint64        `json:"probe_interval_seconds"`
+	ProbeURL        string        `json:"probe_url"`
+	Subscriptions   []string      `json:"subscriptions"`
 }
 
 // Manager owns the xray child process: it fetches the subscription, generates
@@ -85,6 +88,20 @@ type Manager struct {
 
 	reselectCh chan struct{} // buffered trigger: re-select the node (pin died / refreshed)
 
+	// content-aware health / failover (health.go)
+	failMu     sync.Mutex             // serializes verification + failover
+	health     map[string]*nodeHealth // tag -> health state
+	candidates []string               // ranked verified nodes from the last selection
+	lastVerify verifyResult
+
+	// image CDN discovery (cdn.go)
+	cdnMu      sync.Mutex
+	cdn        *ImageCDN
+	lastCDNTry time.Time
+
+	applyMu sync.Mutex // serializes xray config rebuild + restart
+	nodes   []*Node    // last parsed nodes, to rebuild the config without refetching
+
 	stopCh chan struct{}
 	wg     sync.WaitGroup // loop goroutine
 	scanWg sync.WaitGroup // log scanner goroutines
@@ -99,6 +116,7 @@ func NewManager(cfg *config.ProxyConfig, logger *logrus.Logger) *Manager {
 		logger:     logger,
 		latency:    make(map[string]int64),
 		nodeNames:  make(map[string]string),
+		health:     make(map[string]*nodeHealth),
 		reselectCh: make(chan struct{}, 1),
 	}
 }
@@ -143,15 +161,29 @@ func (m *Manager) loop() {
 	refreshTicker := time.NewTicker(time.Duration(m.cfg.RefreshInterval) * time.Second)
 	probeTicker := time.NewTicker(time.Duration(m.cfg.ProbeInterval) * time.Second)
 	healTicker := time.NewTicker(2 * time.Minute)
+	healthInterval := time.Duration(m.cfg.HealthInterval) * time.Second
+	if healthInterval <= 0 {
+		healthInterval = 2 * time.Minute
+	}
+	healthTicker := time.NewTicker(healthInterval)
+	cdnInterval := time.Duration(m.cfg.ImageCDNInterval) * time.Second
+	if cdnInterval <= 0 {
+		cdnInterval = 6 * time.Hour
+	}
+	cdnTicker := time.NewTicker(cdnInterval)
 	defer refreshTicker.Stop()
 	defer probeTicker.Stop()
 	defer healTicker.Stop()
+	defer healthTicker.Stop()
+	defer cdnTicker.Stop()
 
-	// first node selection shortly after the first observatory round
+	// first node selection shortly after the first observatory round, then
+	// the first image CDN discovery through the selected node
 	time.AfterFunc(15*time.Second, func() {
 		m.selectMu.Lock()
-		defer m.selectMu.Unlock()
 		m.selectBestNode()
+		m.selectMu.Unlock()
+		go m.discoverImageCDN(false)
 	})
 
 	pinned := m.cfg.PinNode != "" // pinned mode: keep the node stable
@@ -176,6 +208,10 @@ func (m *Manager) loop() {
 			m.selectMu.Unlock()
 		case <-healTicker.C:
 			m.healCheck()
+		case <-healthTicker.C:
+			m.healthCheck()
+		case <-cdnTicker.C:
+			go m.discoverImageCDN(false)
 		}
 	}
 }
@@ -249,7 +285,30 @@ func (m *Manager) refresh() {
 		return
 	}
 
-	cfgMap := buildXrayConfig(m.cfg, nodes)
+	m.mu.Lock()
+	m.nodes = nodes
+	m.mu.Unlock()
+	m.applyNodes(nodes, true)
+}
+
+// rebuild regenerates the xray config from the last parsed node list (for
+// example when image CDN discovery updates the observatory probe target).
+func (m *Manager) rebuild(fromRefresh bool) {
+	m.mu.RLock()
+	nodes := m.nodes
+	m.mu.RUnlock()
+	if len(nodes) == 0 {
+		return
+	}
+	m.applyNodes(nodes, fromRefresh)
+}
+
+func (m *Manager) applyNodes(nodes []*Node, fromRefresh bool) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	probeURL := m.effectiveProbeURL()
+	cfgMap := buildXrayConfig(m.cfg, nodes, probeURL)
 	bs, err := json.MarshalIndent(cfgMap, "", "  ")
 	if err != nil {
 		m.logger.Errorf("[xray] failed to marshal xray config: %v", err)
@@ -261,7 +320,9 @@ func (m *Manager) refresh() {
 	unchanged := hash == m.configHash && m.cmd != nil && m.cmd.Process != nil
 	m.mu.RUnlock()
 	if unchanged {
-		m.logger.Infof("[xray] subscription unchanged (%d nodes), skip restart", len(nodes))
+		if fromRefresh {
+			m.logger.Infof("[xray] subscription unchanged (%d nodes), skip restart", len(nodes))
+		}
 		return
 	}
 
@@ -289,8 +350,11 @@ func (m *Manager) refresh() {
 	m.nodeNames = names
 	m.nodeCount = len(nodes)
 	m.lastUpdate = now
-	m.lastRefresh = now
+	if fromRefresh {
+		m.lastRefresh = now
+	}
 	m.latency = make(map[string]int64)
+	prevTag := m.currentTag
 	m.currentTag = ""
 	m.mu.Unlock()
 
@@ -298,9 +362,22 @@ func (m *Manager) refresh() {
 		m.logger.Errorf("[xray] failed to start xray: %v", err)
 		return
 	}
-	m.logger.Infof("[xray] xray started with %d nodes, probing %s every %ds", len(nodes), m.cfg.ProbeURL, m.cfg.ProbeInterval)
-	// re-select the pinned node after every subscription refresh
-	m.triggerReselect()
+	m.logger.Infof("[xray] xray started with %d nodes, probing %s every %ds", len(nodes), probeURL, m.cfg.ProbeInterval)
+
+	// keep the previous node pinned right after a config-only rebuild (e.g.
+	// CDN probe change) until the fresh observatory results arrive
+	if !fromRefresh && prevTag != "" {
+		if err := m.overrideBalancer(prevTag); err == nil {
+			m.mu.Lock()
+			m.currentTag = prevTag
+			m.mu.Unlock()
+		}
+	}
+
+	// wait briefly for the first observatory probe results, then select
+	time.AfterFunc(15*time.Second, func() {
+		m.triggerReselect()
+	})
 }
 
 // report logs the currently pinned/selected node and the probe latencies.
@@ -361,14 +438,16 @@ func (m *Manager) report() {
 	}
 }
 
-// selectBestNode measures every alive node against probe-url (from the
-// observatory results) plus each probe-extra-url (temporarily pinning the node
-// via the balancer override API and timing a request through the socks proxy),
-// then pins the node with the lowest combined latency as the proxy node.
+// selectBestNode measures every alive (non-benched) node against probe-url
+// (from the observatory results) plus each probe-extra-url (content-verified),
+// saves the ranked standby candidates, and pins the node with the lowest
+// combined latency.
 func (m *Manager) selectBestNode() {
-	if len(m.cfg.ProbeExtraURLs) == 0 {
-		return
+	extraURLs := m.cfg.ProbeExtraURLs
+	if len(extraURLs) == 0 {
+		extraURLs = []string{static.HOMEPAGE_URL + "/"}
 	}
+	now := time.Now()
 	m.mu.RLock()
 	names := make(map[string]string, len(m.nodeNames))
 	for k, v := range m.nodeNames {
@@ -378,15 +457,24 @@ func (m *Manager) selectBestNode() {
 	for k, v := range m.latency {
 		latency[k] = v
 	}
+	prevTag := m.currentTag
+	tags := make([]string, 0, len(latency))
+	allTags := make([]string, 0, len(latency))
+	for tag := range latency {
+		allTags = append(allTags, tag)
+		if !m.isBenchedLocked(tag, now) {
+			tags = append(tags, tag)
+		}
+	}
 	m.mu.RUnlock()
 
-	tags := make([]string, 0, len(latency))
-	for tag := range latency {
-		tags = append(tags, tag)
-	}
-	if len(tags) == 0 {
+	if len(allTags) == 0 {
 		m.logger.Debug("[xray] node selection skipped: no probe result yet")
 		return
+	}
+	if len(tags) == 0 {
+		m.logger.Warn("[xray] all alive nodes are currently benched, retrying them anyway")
+		tags = allTags
 	}
 
 	// measure only the fastest candidates: the extra probes run serially
@@ -397,23 +485,23 @@ func (m *Manager) selectBestNode() {
 		tags = tags[:maxMeasureCandidates]
 	}
 
-	// pin-node mode: if the configured node name/tag is alive, pin it directly
-	// without re-measuring everything
+	// pin-node mode: if the configured node name/tag is alive and not benched,
+	// verify it serves manhuagui and pin it directly
 	if pin := strings.TrimSpace(m.cfg.PinNode); pin != "" && pin != "auto" {
 		for _, tag := range tags {
 			if tag == pin || names[tag] == pin {
-				if err := m.overrideBalancer(tag); err != nil {
-					m.logger.Errorf("[xray] failed to pin node %s: %v", displayName(tag, names[tag]), err)
+				if m.verifyNodeLocked(tag, false) {
+					m.mu.Lock()
+					m.currentTag = tag
+					m.mu.Unlock()
+					m.logger.Infof("[xray] pinned configured node %s", displayName(tag, names[tag]))
 					return
 				}
-				m.mu.Lock()
-				m.currentTag = tag
-				m.mu.Unlock()
-				m.logger.Infof("[xray] pinned configured node %s", displayName(tag, names[tag]))
-				return
+				m.benchNode(tag, "configured pin failed manhuagui verification")
+				break
 			}
 		}
-		m.logger.Warnf("[xray] configured node %q not alive, falling back to measured selection", pin)
+		m.logger.Warnf("[xray] configured node %q unavailable, falling back to measured selection", pin)
 	}
 
 	type score struct {
@@ -424,23 +512,19 @@ func (m *Manager) selectBestNode() {
 		total   int64
 	}
 	scores := make([]score, 0, len(tags))
-	extraCount := 0
-	extraOK := 0
 	for _, tag := range tags {
 		s := score{tag: tag, name: names[tag], primary: latency[tag]}
 		dead := false
-		for _, u := range m.cfg.ProbeExtraURLs {
+		for _, u := range extraURLs {
 			ms, ok := m.measureViaNode(tag, u)
-			extraCount++
 			if !ok {
 				dead = true
 				break
 			}
 			s.extra += ms
-			extraOK++
 		}
 		if dead {
-			m.logger.Warnf("[xray] node %s unreachable for extra probe, excluded", displayName(tag, names[tag]))
+			m.logger.Warnf("[xray] node %s failed extra probe, excluded", displayName(tag, names[tag]))
 			continue
 		}
 		s.total = s.primary + s.extra
@@ -448,6 +532,9 @@ func (m *Manager) selectBestNode() {
 	}
 	if len(scores) == 0 {
 		m.logger.Warn("[xray] no node passed extra probing, keeping current selection")
+		if prevTag != "" {
+			_ = m.overrideBalancer(prevTag)
+		}
 		return
 	}
 	sort.Slice(scores, func(i, j int) bool { return scores[i].total < scores[j].total })
@@ -456,8 +543,13 @@ func (m *Manager) selectBestNode() {
 		m.logger.Errorf("[xray] failed to pin node %s: %v", displayName(best.tag, best.name), err)
 		return
 	}
+	cands := make([]string, 0, maxCandidates)
+	for i := 0; i < len(scores) && i < maxCandidates; i++ {
+		cands = append(cands, scores[i].tag)
+	}
 	m.mu.Lock()
 	m.currentTag = best.tag
+	m.candidates = cands
 	m.mu.Unlock()
 
 	top := scores
@@ -471,34 +563,13 @@ func (m *Manager) selectBestNode() {
 	m.logger.Infof("[xray] pinned node %s | %s", displayName(best.tag, best.name), strings.Join(parts, ", "))
 }
 
-// measureViaNode temporarily pins the balancer to the given node and times an
-// HTTP GET to the target url through the local socks proxy. The request carries
-// a browser user agent and the manhuagui referer, because the site's WAF
-// rejects headerless probes. Returns the latency in ms and whether the request
-// succeeded.
+// measureViaNode temporarily pins the balancer to the given node and times a
+// content-verified HTTP GET to rawURL through the local socks proxy.
 func (m *Manager) measureViaNode(tag, rawURL string) (int64, bool) {
 	if err := m.overrideBalancer(tag); err != nil {
 		return 0, false
 	}
-	proxyURL, _ := url.Parse("socks5://" + m.SocksAddr())
-	client := &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   5 * time.Second,
-	}
-	req, err := http.NewRequest("GET", rawURL, nil)
-	if err != nil {
-		return 0, false
-	}
-	req.Header.Set("User-Agent", static.USER_AGENT)
-	req.Header.Set("Referer", static.REFERER)
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, false
-	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	return time.Since(start).Milliseconds(), true
+	return m.timedGet(rawURL, 8*time.Second, false)
 }
 
 // overrideBalancer pins the balancer selection to the given outbound tag via
@@ -914,22 +985,37 @@ func (m *Manager) ShouldProxy(host string) bool {
 			return true
 		}
 	}
+	if m.IsImageCDNHost(host) {
+		return true
+	}
 	return false
 }
 
 // Status returns a snapshot of the current proxy state.
 func (m *Manager) Status() *Status {
+	probeURL := m.effectiveProbeURL()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	cands := make([]string, len(m.candidates))
+	copy(cands, m.candidates)
+	var cdnCopy *ImageCDN
+	if m.cdn != nil {
+		c := *m.cdn
+		c.Hosts = append([]ImageHost(nil), m.cdn.Hosts...)
+		cdnCopy = &c
+	}
 	st := &Status{
 		Enabled:         m.cfg.Enabled,
 		Ready:           m.ready,
 		NodeCount:       m.nodeCount,
 		CurrentTag:      m.currentTag,
+		Candidates:      cands,
+		Benched:         m.benchedSnapshotLocked(),
+		ImageCDN:        cdnCopy,
 		LastUpdated:     m.lastUpdate,
 		RefreshInterval: m.cfg.RefreshInterval,
 		ProbeInterval:   m.cfg.ProbeInterval,
-		ProbeURL:        m.cfg.ProbeURL,
+		ProbeURL:        probeURL,
 		Subscriptions:   m.cfg.Subscriptions,
 	}
 	if m.currentTag != "" {

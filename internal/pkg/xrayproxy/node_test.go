@@ -144,7 +144,7 @@ func TestBuildXrayConfig(t *testing.T) {
 		"ss://" + base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:pw")) + "@1.2.3.4:8388",
 		"vless://00000000-0000-0000-0000-000000000000@example.com:443?type=ws&security=tls&sni=x.com",
 	})
-	cfgMap := buildXrayConfig(testProxyConfig(), nodes)
+	cfgMap := buildXrayConfig(testProxyConfig(), nodes, "")
 	bs, err := json.Marshal(cfgMap)
 	if err != nil {
 		t.Fatalf("marshal failed: %v", err)

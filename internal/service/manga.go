@@ -12,6 +12,7 @@ import (
 	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/lzstring"
 	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/module/sn"
 	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/static"
+	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/xrayproxy"
 	"github.com/PuerkitoBio/goquery"
 	"math"
 	"net/http"
@@ -24,6 +25,7 @@ type MangaService struct {
 	httpService     *HttpService
 	categoryService *CategoryService
 	authorService   *AuthorService
+	proxy           *xrayproxy.Manager
 }
 
 func NewMangaService() *MangaService {
@@ -31,6 +33,7 @@ func NewMangaService() *MangaService {
 		httpService:     xmodule.MustGetByName(sn.SHttpService).(*HttpService),
 		categoryService: xmodule.MustGetByName(sn.SCategoryService).(*CategoryService),
 		authorService:   xmodule.MustGetByName(sn.SAuthorService).(*AuthorService),
+		proxy:           xmodule.MustGetByName(sn.SProxyManager).(*xrayproxy.Manager),
 	}
 }
 
@@ -316,12 +319,12 @@ func (m *MangaService) GetMangaChapter(mid, cid uint64) (*object.MangaChapter, e
 	obj.MangaCover = fmt.Sprintf(static.MANGA_COVER_S_URL, obj.MangaCover)
 	obj.MangaUrl = fmt.Sprintf(static.MANGA_PAGE_URL, mid)
 	obj.Url = url
+	imgBase := fmt.Sprintf(static.MANGA_SOURCE_URL, "i")
+	if m.proxy != nil {
+		imgBase = m.proxy.ImageBaseURL()
+	}
 	for idx := range obj.Pages {
-		// https://cf.hamreus.com/scripts/core_2C5AD3BA009F5A0F5CCE4B6875F17FF70D5663A9.js
-		// 自动 h: "i" (100) | "us" (1)
-		// 电信 h: "eu" (100) | "i" (1) | "us" (1)
-		// 联通 h: "us" (100) | "i" (1) | "eu" (1)
-		obj.Pages[idx] = fmt.Sprintf("%s%s%s?e=%d&m=%s", fmt.Sprintf(static.MANGA_SOURCE_URL, "i"), obj.Path, obj.Pages[idx], obj.Sl.E, obj.Sl.M)
+		obj.Pages[idx] = fmt.Sprintf("%s%s%s?e=%d&m=%s", imgBase, obj.Path, obj.Pages[idx], obj.Sl.E, obj.Sl.M)
 	}
 
 	// return

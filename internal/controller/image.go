@@ -5,6 +5,7 @@ import (
 	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/config"
 	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/module/sn"
 	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/result"
+	"github.com/Aoi-hosizora/manhuagui-api/internal/pkg/xrayproxy"
 	"github.com/Aoi-hosizora/manhuagui-api/internal/service"
 	"github.com/gin-gonic/gin"
 	"io"
@@ -20,6 +21,7 @@ var defaultImageHosts = []string{"hamreus.com", "mhgui.com"}
 // replaced by the fast server path through the pinned lowest-latency node.
 type ImageProxyController struct {
 	httpService *service.HttpService
+	proxy       *xrayproxy.Manager
 	hosts       []string // whitelist, entries may start with "." for subdomains
 }
 
@@ -30,6 +32,7 @@ func NewImageProxyController() *ImageProxyController {
 	}
 	return &ImageProxyController{
 		httpService: xmodule.MustGetByName(sn.SHttpService).(*service.HttpService),
+		proxy:       xmodule.MustGetByName(sn.SProxyManager).(*xrayproxy.Manager),
 		hosts:       hosts,
 	}
 }
@@ -50,7 +53,7 @@ func (c *ImageProxyController) allowImageHost(host string) bool {
 			return true
 		}
 	}
-	return false
+	return c.proxy != nil && c.proxy.IsImageCDNHost(host)
 }
 
 // GET /v1/image/proxy?url=<encoded image url>

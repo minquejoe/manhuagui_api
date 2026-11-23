@@ -89,6 +89,28 @@ type ProxyConfig struct {
 	// re-selecting every probe-interval.
 	PinNode string `yaml:"pin-node" default:"auto"`
 
+	// Content-aware health checking and failover. A node is only healthy when
+	// www.manhuagui.com returns a real page (HTTP 200 + site marker) through
+	// it; a reachable node that gets WAF 403 pages is treated as failed.
+	//   - health-interval: seconds between active checks of the current node;
+	//   - fail-threshold: consecutive proxied request failures (network error,
+	//     5xx) before the node is verified and possibly benched; 403/429
+	//     responses trigger verification immediately;
+	//   - bench-base / bench-max: a failed node is excluded for bench-base
+	//     seconds, doubling on every repeated failure up to bench-max.
+	HealthInterval uint64 `yaml:"health-interval" default:"120"  validate:"omitempty,gt=0"`
+	FailThreshold  uint32 `yaml:"fail-threshold"  default:"3"    validate:"omitempty,gt=0"`
+	BenchBase      uint64 `yaml:"bench-base"      default:"600"  validate:"omitempty,gt=0"`
+	BenchMax       uint64 `yaml:"bench-max"       default:"7200" validate:"omitempty,gt=0"`
+
+	// ImageCDN controls image CDN discovery: "auto" (default) periodically
+	// reads the site's chapter page scripts to find the current image CDN
+	// hosts (e.g. i/eu/us.hamreus.com), picks the best reachable one, uses it
+	// for chapter page urls and as the xray observatory probe target
+	// (overriding probe-url); "off" keeps i.hamreus.com and probe-url.
+	ImageCDN         string `yaml:"image-cdn"          default:"auto"`
+	ImageCDNInterval uint64 `yaml:"image-cdn-interval" default:"21600" validate:"omitempty,gt=0"` // seconds
+
 	// ImageHosts is the whitelist of image CDN hosts allowed to be fetched
 	// through GET /v1/image/proxy (SSRF protection). Defaults to hamreus.com
 	// and mhgui.com.

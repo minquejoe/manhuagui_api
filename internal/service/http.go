@@ -51,25 +51,70 @@ func (h *HttpService) proxyFunc(req *http.Request) (*url.URL, error) {
 	return nil, nil
 }
 
-func (h *HttpService) DoRequest(client *http.Client, req *http.Request) ([]byte, *http.Response, error) {
+func (h *HttpService) applyDefaultHeaders(req *http.Request) {
 	if req.Header.Get(headers.UserAgent) == "" {
 		req.Header.Add(headers.UserAgent, static.USER_AGENT)
 	}
 	if req.Header.Get(headers.Referer) == "" {
 		req.Header.Add(headers.Referer, static.REFERER)
 	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	}
+	if req.Header.Get("Accept-Language") == "" {
+		req.Header.Add("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	}
+}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		// Retry idempotent requests once on network errors: when the proxied
-		// node dies between probe cycles, the first attempt fails and the
-		// retry is routed through the next lowest-latency node.
-		if (req.Method == http.MethodGet || req.Method == http.MethodHead) && req.Body == nil {
-			resp, err = client.Do(req.Clone(req.Context()))
+func (h *HttpService) DoRequest(client *http.Client, req *http.Request) ([]byte, *http.Response, error) {
+	h.applyDefaultHeaders(req)
+
+	proxied := h.proxy != nil && h.proxy.IsReady() && h.proxy.ShouldProxy(req.URL.Hostname())
+	idempotent := (req.Method == http.MethodGet || req.Method == http.MethodHead) && req.Body == nil
+
+	var resp *http.Response
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		r := req
+		if attempt > 0 {
+			r = req.Clone(req.Context())
 		}
+		tag := ""
+		if proxied {
+			tag = h.proxy.CurrentTag()
+		}
+
+		resp, err = client.Do(r)
 		if err != nil {
+			if proxied {
+				h.proxy.ReportFailure(tag, xrayproxy.FailureNetwork, err.Error())
+			}
+			if idempotent && attempt == 0 {
+				continue
+			}
 			return nil, nil, fmt.Errorf("network error: %v", err)
 		}
+
+		if proxied {
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+				switched := h.proxy.ReportFailure(tag, xrayproxy.FailureBlocked, fmt.Sprintf("HTTP %d on %s", resp.StatusCode, req.URL.Hostname()))
+				if switched && idempotent && attempt == 0 {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					continue
+				}
+			} else if resp.StatusCode >= 500 {
+				switched := h.proxy.ReportFailure(tag, xrayproxy.FailureServer, fmt.Sprintf("HTTP %d on %s", resp.StatusCode, req.URL.Hostname()))
+				if switched && idempotent && attempt == 0 {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					continue
+				}
+			} else if resp.StatusCode < 400 {
+				h.proxy.ReportSuccess(tag)
+			}
+		}
+		break
 	}
 	body := resp.Body
 	defer body.Close()
@@ -106,12 +151,7 @@ func (h *HttpService) HttpGetStream(rawURL string, redirectAllowed func(host str
 	if fn != nil {
 		fn(req)
 	}
-	if req.Header.Get(headers.UserAgent) == "" {
-		req.Header.Add(headers.UserAgent, static.USER_AGENT)
-	}
-	if req.Header.Get(headers.Referer) == "" {
-		req.Header.Add(headers.Referer, static.REFERER)
-	}
+	h.applyDefaultHeaders(req)
 
 	client := &http.Client{
 		Transport: h.transport,
@@ -125,20 +165,59 @@ func (h *HttpService) HttpGetStream(rawURL string, redirectAllowed func(host str
 			return nil
 		},
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("network error: %v", err)
+	proxied := h.proxy != nil && h.proxy.IsReady() && h.proxy.ShouldProxy(req.URL.Hostname())
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		r := req
+		if attempt > 0 {
+			r = req.Clone(req.Context())
+		}
+		tag := ""
+		if proxied {
+			tag = h.proxy.CurrentTag()
+		}
+		resp, err = client.Do(r)
+		if err != nil {
+			if proxied {
+				h.proxy.ReportFailure(tag, xrayproxy.FailureNetwork, err.Error())
+			}
+			if attempt == 0 {
+				continue
+			}
+			return nil, fmt.Errorf("network error: %v", err)
+		}
+		if proxied {
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+				if h.proxy.ReportFailure(tag, xrayproxy.FailureBlocked, fmt.Sprintf("HTTP %d on %s", resp.StatusCode, req.URL.Hostname())) && attempt == 0 {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					continue
+				}
+			} else if resp.StatusCode >= 500 {
+				if h.proxy.ReportFailure(tag, xrayproxy.FailureServer, fmt.Sprintf("HTTP %d on %s", resp.StatusCode, req.URL.Hostname())) && attempt == 0 {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					continue
+				}
+			} else if resp.StatusCode < 400 {
+				h.proxy.ReportSuccess(tag)
+			}
+		}
+		break
 	}
 	return resp, nil
 }
 
 func (h *HttpService) HttpGetDocument(url string, fn func(*http.Request)) ([]byte, *goquery.Document, error) {
-	bs, _, err := h.HttpGet(url, fn)
+	bs, resp, err := h.HttpGet(url, fn)
 	if err != nil {
 		return nil, nil, err
 	}
 	if bytes.Contains(bs, []byte(static.NOT_FOUND_TOKEN)) {
 		return nil, nil, nil
+	}
+	if resp != nil && resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("upstream status %d for %s", resp.StatusCode, url)
 	}
 
 	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(bs))

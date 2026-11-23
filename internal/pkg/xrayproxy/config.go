@@ -14,7 +14,10 @@ import (
 //     traffic through the node with the lowest measured HTTP latency;
 //   - a gRPC API (ObservatoryService + RoutingService) listening on
 //     127.0.0.1:api-port for status reporting.
-func buildXrayConfig(cfg *config.ProxyConfig, nodes []*Node) map[string]any {
+func buildXrayConfig(cfg *config.ProxyConfig, nodes []*Node, probeURL string) map[string]any {
+	if probeURL == "" {
+		probeURL = cfg.ProbeURL
+	}
 	tags := make([]string, 0, len(nodes))
 	outbounds := make([]any, 0, len(nodes)+3)
 	for _, n := range nodes {
@@ -74,7 +77,7 @@ func buildXrayConfig(cfg *config.ProxyConfig, nodes []*Node) map[string]any {
 		},
 		"observatory": map[string]any{
 			"subjectSelector":   tags,
-			"probeUrl":          cfg.ProbeURL,
+			"probeUrl":          probeURL,
 			"probeInterval":     fmt.Sprintf("%ds", cfg.ProbeInterval),
 			"enableConcurrency": true,
 		},

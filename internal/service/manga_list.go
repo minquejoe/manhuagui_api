@@ -436,7 +436,7 @@ func (m *MangaListService) GetRecentPublishedMangasFromMobile(pa *param.PagePara
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, doc, err := m.httpService.HttpGetDocument(static.MANGA_CATEGORY_URL, nil)
+			_, doc, err := m.httpService.HttpGetDocument(static.MANGA_CATEGORY_URL+"/", nil)
 			if err != nil {
 				err2 = err
 				return
