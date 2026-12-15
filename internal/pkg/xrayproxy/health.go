@@ -54,6 +54,7 @@ const (
 	maxFailoverTries   = 5
 	maxCandidates      = 5
 	siteMarker         = "manhuagui"
+	siteProbeBodyLimit = 64 << 10 // site marker appears in the first few KB
 	probeBodyLimit     = 2 << 20
 	allBlockedHaltSize = 3 // stop benching after this many consecutive verify failures in one failover
 )
@@ -169,8 +170,11 @@ func (m *Manager) ReportFailure(tag string, kind FailureKind, reason string) boo
 
 // healthCheck actively verifies the current node and the image CDN through it.
 func (m *Manager) healthCheck() {
-	tag := m.CurrentTag()
-	if tag == "" {
+	m.mu.RLock()
+	tag, ready, alive := m.currentTag, m.ready, len(m.latency)
+	m.mu.RUnlock()
+	if !ready || tag == "" || alive == 0 {
+		// healCheck handles startup failures, xray exits, and all-nodes-dead recovery
 		return
 	}
 	m.failMu.Lock()
@@ -189,6 +193,15 @@ func (m *Manager) healthCheck() {
 		return
 	}
 
+	// node verified healthy: decay previous bench penalty so an old transient
+	// failure does not permanently keep it at max backoff
+	m.mu.Lock()
+	if h, ok := m.health[tag]; ok {
+		h.fails = 0
+		h.benchCount = 0
+	}
+	m.mu.Unlock()
+
 	// manhuagui is fine through this node: if the image CDN is not, the CDN
 	// host itself has probably changed or died -> re-discover it
 	if probe := m.imageProbeURL(); probe != "" {
@@ -202,6 +215,7 @@ func (m *Manager) healthCheck() {
 }
 
 // benchNode excludes a node from selection for an exponentially growing time.
+// If the node is already benched, it avoids incrementing benchCount repeatedly.
 func (m *Manager) benchNode(tag, reason string) {
 	base := time.Duration(m.cfg.BenchBase) * time.Second
 	if base <= 0 {
@@ -211,8 +225,15 @@ func (m *Manager) benchNode(tag, reason string) {
 	if max <= 0 {
 		max = 2 * time.Hour
 	}
+	now := time.Now()
 	m.mu.Lock()
 	h := m.healthOfLocked(tag)
+	if now.Before(h.benchUntil) {
+		h.lastReason = reason
+		h.fails = 0
+		m.mu.Unlock()
+		return
+	}
 	h.benchCount++
 	d := base
 	for i := 1; i < h.benchCount && d < max; i++ {
@@ -221,7 +242,7 @@ func (m *Manager) benchNode(tag, reason string) {
 	if d > max {
 		d = max
 	}
-	h.benchUntil = time.Now().Add(d)
+	h.benchUntil = now.Add(d)
 	h.fails = 0
 	h.lastReason = reason
 	name := m.nodeNames[tag]
@@ -276,11 +297,20 @@ func (m *Manager) failoverLocked(failed string) bool {
 		m.benchNode(t, "failover verification failed")
 	}
 
-	// nothing verified: go back to the failed node (better than a random one)
-	// and ask for a full selection round
+	// nothing verified: restore previous override, trigger a subscription
+	// refresh / DNS re-resolve (in case relay IPs rotated), and reschedule
+	// selection if observatory still has alive nodes
 	_ = m.overrideBalancer(failed)
-	m.logger.Errorf("[xray] failover from %s found no working node, scheduling full re-selection", m.displayTag(failed))
-	m.triggerReselect()
+	m.mu.RLock()
+	alive := len(m.latency)
+	m.mu.RUnlock()
+	if alive == 0 || consecutiveFails >= allBlockedHaltSize {
+		m.logger.Errorf("[xray] failover from %s found no working node, triggering subscription refresh / DNS re-resolve", m.displayTag(failed))
+		m.triggerRefresh()
+	} else {
+		m.logger.Errorf("[xray] failover from %s found no working node, scheduling full re-selection", m.displayTag(failed))
+		m.triggerReselect()
+	}
 	return false
 }
 
@@ -303,7 +333,7 @@ func (m *Manager) verifyNodeLocked(tag string, useCache bool) bool {
 		if attempt > 0 {
 			time.Sleep(time.Second)
 		}
-		_, ok = m.timedGet(static.HOMEPAGE_URL+"/", 10*time.Second, true)
+		_, ok = m.timedGet(static.HOMEPAGE_URL+"/", 12*time.Second, true)
 	}
 	m.mu.Lock()
 	m.lastVerify = verifyResult{tag: tag, ok: ok, at: time.Now()}
@@ -338,7 +368,7 @@ func (m *Manager) timedGet(rawURL string, timeout time.Duration, _ bool) (int64,
 	defer resp.Body.Close()
 	strict := isSiteHost(u.Hostname())
 	if strict {
-		bs, err := io.ReadAll(io.LimitReader(resp.Body, probeBodyLimit))
+		bs, err := io.ReadAll(io.LimitReader(resp.Body, siteProbeBodyLimit))
 		if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(strings.ToLower(string(bs)), siteMarker) {
 			return 0, false
 		}

@@ -26,6 +26,15 @@ func TestBenchBackoffAndSnapshot(t *testing.T) {
 		t.Fatalf("expected ~60s backoff, got %s", d1)
 	}
 
+	// Re-benching an already-benched node must not inflate benchCount.
+	m.benchNode("node-1", "duplicate check while benched")
+	snap = m.benchedSnapshotLocked()
+	if len(snap) != 1 || snap[0].Count != 1 {
+		t.Fatalf("expected benchCount to stay 1 while already benched, got %+v", snap)
+	}
+
+	// Simulate bench expiry, then fail again -> backoff doubles to 120s.
+	m.health["node-1"].benchUntil = time.Now().Add(-time.Second)
 	m.benchNode("node-1", "blocked again")
 	snap = m.benchedSnapshotLocked()
 	d2 := time.Until(snap[0].Until)
@@ -33,11 +42,69 @@ func TestBenchBackoffAndSnapshot(t *testing.T) {
 		t.Fatalf("expected ~120s backoff, got %s", d2)
 	}
 
+	// Expire and fail a third time -> capped at 180s.
+	m.health["node-1"].benchUntil = time.Now().Add(-time.Second)
 	m.benchNode("node-1", "blocked third time")
 	snap = m.benchedSnapshotLocked()
 	d3 := time.Until(snap[0].Until)
 	if d3 < 175*time.Second || d3 > 185*time.Second {
 		t.Fatalf("expected capped ~180s backoff, got %s", d3)
+	}
+}
+
+func TestRetryBackoff(t *testing.T) {
+	cases := []struct {
+		fails int
+		want  time.Duration
+	}{
+		{0, 15 * time.Second},
+		{1, 15 * time.Second},
+		{2, 30 * time.Second},
+		{3, 60 * time.Second},
+		{4, 2 * time.Minute},
+		{5, 4 * time.Minute},
+		{6, 5 * time.Minute},
+		{20, 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		if got := retryBackoff(tc.fails); got != tc.want {
+			t.Fatalf("retryBackoff(%d) = %s, want %s", tc.fails, got, tc.want)
+		}
+	}
+}
+
+func TestSelectImageHostHysteresis(t *testing.T) {
+	hosts := []ImageHost{
+		{Host: "i.hamreus.com", Weight: 0.1, Reachable: true, Latency: 900},
+		{Host: "us.hamreus.com", Weight: 1, Reachable: true, Latency: 1186},
+		{Host: "us2.hamreus.com", Weight: 1, Reachable: true, Latency: 1375},
+		{Host: "eu.hamreus.com", Weight: 4, Reachable: true, Latency: 1900},
+	}
+	// Initial pick prefers the weight >= maxW/4 tier (eu, us, us2), fastest is us.
+	if got := selectImageHost(hosts, ""); got != "us.hamreus.com" {
+		t.Fatalf("initial pick = %q, want us.hamreus.com", got)
+	}
+	// Small latency jitter (1375ms vs 1186ms) keeps currentBest (us2) to avoid xray restart.
+	if got := selectImageHost(hosts, "us2.hamreus.com"); got != "us2.hamreus.com" {
+		t.Fatalf("expected hysteresis to keep us2.hamreus.com, got %q", got)
+	}
+	// Drastically slower (>2x and >=1000ms slower) switches to fastest.
+	slowHosts := []ImageHost{
+		{Host: "us.hamreus.com", Weight: 1, Reachable: true, Latency: 900},
+		{Host: "us2.hamreus.com", Weight: 1, Reachable: true, Latency: 2500},
+		{Host: "eu.hamreus.com", Weight: 4, Reachable: true, Latency: 1800},
+	}
+	if got := selectImageHost(slowHosts, "us2.hamreus.com"); got != "us.hamreus.com" {
+		t.Fatalf("expected switch when currentBest is >2x and >1s slower, got %q", got)
+	}
+	// Unreachable currentBest switches immediately.
+	deadHosts := []ImageHost{
+		{Host: "us.hamreus.com", Weight: 1, Reachable: true, Latency: 1200},
+		{Host: "us2.hamreus.com", Weight: 1, Reachable: false, Latency: 0},
+		{Host: "eu.hamreus.com", Weight: 4, Reachable: true, Latency: 1800},
+	}
+	if got := selectImageHost(deadHosts, "us2.hamreus.com"); got != "us.hamreus.com" {
+		t.Fatalf("expected switch when currentBest is unreachable, got %q", got)
 	}
 }
 

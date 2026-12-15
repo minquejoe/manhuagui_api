@@ -72,21 +72,26 @@ type Manager struct {
 	cfg    *config.ProxyConfig
 	logger *logrus.Logger
 
-	mu          sync.RWMutex
-	cmd         *exec.Cmd
-	logDone     chan struct{} // stops the xray log follower
-	ready       bool
-	configHash  string
-	latency     map[string]int64  // tag -> latest measured latency in ms
-	nodeNames   map[string]string // tag -> display name
-	nodeCount   int
-	lastUpdate  time.Time
-	currentTag  string
-	lastRefresh time.Time // last subscription fetch, for the self-heal check
+	mu               sync.RWMutex
+	cmd              *exec.Cmd
+	cmdDone          chan struct{} // closed when current xray process exits
+	logDone          chan struct{} // stops the xray log follower
+	ready            bool
+	configHash       string
+	latency          map[string]int64  // tag -> latest measured latency in ms
+	nodeNames        map[string]string // tag -> display name
+	nodeCount        int
+	lastUpdate       time.Time
+	currentTag       string
+	lastRefresh      time.Time // last successful subscription refresh
+	lastRefreshTry   time.Time // last subscription refresh attempt (for retry backoff)
+	refreshFailCount int       // consecutive subscription refresh failures
+	usingCache       bool      // true when running from cached subscription lines
 
 	selectMu sync.Mutex // serializes selectBestNode rounds (initial + ticker)
 
 	reselectCh chan struct{} // buffered trigger: re-select the node (pin died / refreshed)
+	refreshCh  chan struct{} // buffered trigger: refresh subscription & re-resolve node IPs
 
 	// content-aware health / failover (health.go)
 	failMu     sync.Mutex             // serializes verification + failover
@@ -118,6 +123,7 @@ func NewManager(cfg *config.ProxyConfig, logger *logrus.Logger) *Manager {
 		nodeNames:  make(map[string]string),
 		health:     make(map[string]*nodeHealth),
 		reselectCh: make(chan struct{}, 1),
+		refreshCh:  make(chan struct{}, 1),
 	}
 }
 
@@ -157,10 +163,10 @@ func (m *Manager) Stop() {
 
 func (m *Manager) loop() {
 	defer m.wg.Done()
-	m.refresh()
+	m.refresh(false)
 	refreshTicker := time.NewTicker(time.Duration(m.cfg.RefreshInterval) * time.Second)
 	probeTicker := time.NewTicker(time.Duration(m.cfg.ProbeInterval) * time.Second)
-	healTicker := time.NewTicker(2 * time.Minute)
+	healTicker := time.NewTicker(30 * time.Second)
 	healthInterval := time.Duration(m.cfg.HealthInterval) * time.Second
 	if healthInterval <= 0 {
 		healthInterval = 2 * time.Minute
@@ -177,22 +183,20 @@ func (m *Manager) loop() {
 	defer healthTicker.Stop()
 	defer cdnTicker.Stop()
 
-	// first node selection shortly after the first observatory round, then
-	// the first image CDN discovery through the selected node
-	time.AfterFunc(15*time.Second, func() {
-		m.selectMu.Lock()
-		m.selectBestNode()
-		m.selectMu.Unlock()
-		go m.discoverImageCDN(false)
-	})
-
 	pinned := m.cfg.PinNode != "" // pinned mode: keep the node stable
 	for {
 		select {
 		case <-m.stopCh:
 			return
 		case <-refreshTicker.C:
-			m.refresh()
+			m.refresh(false)
+		case <-m.refreshCh:
+			m.mu.RLock()
+			lastTry, nodeCount := m.lastRefreshTry, m.nodeCount
+			m.mu.RUnlock()
+			if nodeCount == 0 || lastTry.IsZero() || time.Since(lastTry) >= 5*time.Minute {
+				m.refresh(true)
+			}
 		case <-probeTicker.C:
 			m.report()
 			if !pinned {
@@ -216,26 +220,77 @@ func (m *Manager) loop() {
 	}
 }
 
-// healCheck refreshes the subscription when every node is dead, but is
-// rate-limited to avoid hammering the subscription server. Before refreshing,
-// it asks the xray balancer directly: if xray still selects a node, the
-// observatory data is fine and only our log parsing is missing results, so no
-// subscription refresh is needed.
+func retryBackoff(fails int) time.Duration {
+	if fails <= 1 {
+		return 15 * time.Second
+	}
+	d := 15 * time.Second
+	for i := 1; i < fails && d < 5*time.Minute; i++ {
+		d *= 2
+	}
+	if d > 5*time.Minute {
+		return 5 * time.Minute
+	}
+	return d
+}
+
+// healCheck keeps the xray proxy alive across boot-time DNS glitches, xray
+// crashes, and relay IP rotations:
+//  1. If no nodes are loaded or xray isn't ready, retry refresh with capped
+//     exponential backoff (15s..5m) instead of waiting 24h for refreshTicker.
+//  2. If running on a cached subscription from an offline boot, retry the live
+//     fetch every 5m.
+//  3. If every node in the observatory is dead (verified against the balancer's
+//     observatory PrincipleTarget — NOT our own Override), refresh the
+//     subscription and re-resolve relay IPs.
 func (m *Manager) healCheck() {
+	now := time.Now()
 	m.mu.RLock()
-	nodeCount, lastRefresh, alive := m.nodeCount, m.lastRefresh, len(m.latency)
+	nodeCount := m.nodeCount
+	ready := m.ready
+	alive := len(m.latency)
+	lastUpdate := m.lastUpdate
+	lastRefresh := m.lastRefresh
+	lastTry := m.lastRefreshTry
+	failCount := m.refreshFailCount
+	usingCache := m.usingCache
 	m.mu.RUnlock()
-	if nodeCount == 0 || alive > 0 {
+
+	if nodeCount == 0 || !ready {
+		backoff := retryBackoff(failCount)
+		if !lastTry.IsZero() && now.Sub(lastTry) < backoff {
+			return
+		}
+		m.logger.Warnf("[xray] proxy not ready (nodes=%d, ready=%v), retrying subscription refresh", nodeCount, ready)
+		m.refresh(true)
 		return
 	}
-	if tag, err := m.queryBalancer(); err == nil && tag != "" {
-		m.logger.Warnf("[xray] no probe results parsed but the balancer selects %s, skipping subscription refresh", tag)
+
+	if usingCache {
+		if lastTry.IsZero() || now.Sub(lastTry) >= 5*time.Minute {
+			m.logger.Info("[xray] running on cached subscription, retrying live subscription fetch")
+			m.refresh(false)
+		}
+		return
+	}
+
+	if alive > 0 {
+		return
+	}
+	// give xray a grace period right after startup/restart to complete its first probe round
+	if !lastUpdate.IsZero() && now.Sub(lastUpdate) < 45*time.Second {
+		return
+	}
+	// Check ONLY the observatory's PrincipleTarget (never Override, which
+	// keeps returning our pinned tag even when every outbound is dead).
+	if _, principle, err := m.queryBalancerState(); err == nil && principle != "" && principle != "direct" {
+		m.logger.Warnf("[xray] no probe results parsed but balancer observatory selects %s, triggering re-selection", principle)
 		m.triggerReselect()
 		return
 	}
-	if time.Since(lastRefresh) > 10*time.Minute {
-		m.logger.Warnf("[xray] all %d nodes are dead, refreshing subscription now", nodeCount)
-		m.refresh()
+	if lastRefresh.IsZero() || now.Sub(lastRefresh) >= 5*time.Minute {
+		m.logger.Warnf("[xray] all %d nodes are dead, refreshing subscription and re-resolving node IPs", nodeCount)
+		m.refresh(true)
 	}
 }
 
@@ -247,9 +302,22 @@ func (m *Manager) triggerReselect() {
 	}
 }
 
+// triggerRefresh requests a subscription refresh + DNS re-resolution without blocking.
+func (m *Manager) triggerRefresh() {
+	select {
+	case m.refreshCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) subCachePath() string {
+	return filepath.Join(filepath.Dir(m.cfg.XrayConfig), "subscription.cache")
+}
+
 // refresh re-fetches the subscription, regenerates the xray config, and
-// restarts xray if the node list changed.
-func (m *Manager) refresh() {
+// restarts xray if the node list/IPs changed (or forceRestart is set).
+func (m *Manager) refresh(forceRestart bool) {
+	now := time.Now()
 	lines := make([]string, 0)
 	for _, sub := range m.cfg.Subscriptions {
 		body, err := m.fetchSubscription(sub)
@@ -264,12 +332,37 @@ func (m *Manager) refresh() {
 		}
 		lines = append(lines, strings.Split(text, "\n")...)
 	}
+
+	fromCache := false
+	if len(lines) > 0 {
+		// persist decoded lines so a future boot during a transient outage can still start xray
+		cachePath := m.subCachePath()
+		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
+			_ = os.WriteFile(cachePath, []byte(strings.Join(lines, "\n")), 0o600)
+		}
+	} else {
+		m.mu.RLock()
+		needFallback := m.nodeCount == 0 || !m.ready
+		m.mu.RUnlock()
+		if needFallback {
+			if cached, err := os.ReadFile(m.subCachePath()); err == nil && len(bytes.TrimSpace(cached)) > 0 {
+				lines = strings.Split(string(cached), "\n")
+				fromCache = true
+				m.logger.Warnf("[xray] live subscription fetch failed, falling back to cached subscription (%s)", m.subCachePath())
+			}
+		}
+	}
+
 	nodes, warnings := parseNodes(lines)
 	for _, w := range warnings {
 		m.logger.Warnf("[xray] %s", w)
 	}
 	if len(nodes) == 0 {
 		m.logger.Error("[xray] no usable node parsed from subscriptions")
+		m.mu.Lock()
+		m.lastRefreshTry = now
+		m.refreshFailCount++
+		m.mu.Unlock()
 		return
 	}
 
@@ -282,13 +375,20 @@ func (m *Manager) refresh() {
 	}
 	if len(nodes) == 0 {
 		m.logger.Error("[xray] no usable node left after DNS resolution")
+		m.mu.Lock()
+		m.lastRefreshTry = now
+		m.refreshFailCount++
+		m.mu.Unlock()
 		return
 	}
 
 	m.mu.Lock()
+	m.lastRefreshTry = now
+	m.refreshFailCount = 0
+	m.usingCache = fromCache
 	m.nodes = nodes
 	m.mu.Unlock()
-	m.applyNodes(nodes, true)
+	m.applyNodes(nodes, true, forceRestart)
 }
 
 // rebuild regenerates the xray config from the last parsed node list (for
@@ -300,10 +400,10 @@ func (m *Manager) rebuild(fromRefresh bool) {
 	if len(nodes) == 0 {
 		return
 	}
-	m.applyNodes(nodes, fromRefresh)
+	m.applyNodes(nodes, fromRefresh, false)
 }
 
-func (m *Manager) applyNodes(nodes []*Node, fromRefresh bool) {
+func (m *Manager) applyNodes(nodes []*Node, fromRefresh, forceRestart bool) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
@@ -317,10 +417,13 @@ func (m *Manager) applyNodes(nodes []*Node, fromRefresh bool) {
 	hash := hashOf(bs)
 
 	m.mu.RLock()
-	unchanged := hash == m.configHash && m.cmd != nil && m.cmd.Process != nil
+	unchanged := !forceRestart && hash == m.configHash && m.cmd != nil && m.cmd.Process != nil && m.ready
 	m.mu.RUnlock()
 	if unchanged {
 		if fromRefresh {
+			m.mu.Lock()
+			m.lastRefresh = time.Now()
+			m.mu.Unlock()
 			m.logger.Infof("[xray] subscription unchanged (%d nodes), skip restart", len(nodes))
 		}
 		return
@@ -352,6 +455,10 @@ func (m *Manager) applyNodes(nodes []*Node, fromRefresh bool) {
 	m.lastUpdate = now
 	if fromRefresh {
 		m.lastRefresh = now
+		// reset old bench timers when relay IPs / subscription refreshed
+		m.health = make(map[string]*nodeHealth)
+		m.candidates = nil
+		m.lastVerify = verifyResult{}
 	}
 	m.latency = make(map[string]int64)
 	prevTag := m.currentTag
@@ -550,6 +657,7 @@ func (m *Manager) selectBestNode() {
 	m.mu.Lock()
 	m.currentTag = best.tag
 	m.candidates = cands
+	needCDN := m.cdn == nil && m.cdnAuto()
 	m.mu.Unlock()
 
 	top := scores
@@ -561,6 +669,9 @@ func (m *Manager) selectBestNode() {
 		parts = append(parts, fmt.Sprintf("%s %dms(probe)+%dms(extra)=%dms", displayName(s.tag, s.name), s.primary, s.extra, s.total))
 	}
 	m.logger.Infof("[xray] pinned node %s | %s", displayName(best.tag, best.name), strings.Join(parts, ", "))
+	if needCDN {
+		go m.discoverImageCDN(false)
+	}
 }
 
 // measureViaNode temporarily pins the balancer to the given node and times a
@@ -569,7 +680,7 @@ func (m *Manager) measureViaNode(tag, rawURL string) (int64, bool) {
 	if err := m.overrideBalancer(tag); err != nil {
 		return 0, false
 	}
-	return m.timedGet(rawURL, 8*time.Second, false)
+	return m.timedGet(rawURL, 12*time.Second, false)
 }
 
 // overrideBalancer pins the balancer selection to the given outbound tag via
@@ -619,10 +730,32 @@ func (m *Manager) restartXray() error {
 	_ = logFile.Close() // the child process owns the fd now
 
 	logDone := make(chan struct{})
+	cmdDone := make(chan struct{})
 	m.mu.Lock()
 	m.cmd = cmd
+	m.cmdDone = cmdDone
 	m.logDone = logDone
 	m.mu.Unlock()
+
+	// Reap the xray child process and detect unexpected exits so healCheck can restart it.
+	go func() {
+		err := cmd.Wait()
+		close(cmdDone)
+		m.mu.Lock()
+		if m.cmd == cmd {
+			m.cmd = nil
+			m.cmdDone = nil
+			m.ready = false
+			if m.logDone != nil {
+				close(m.logDone)
+				m.logDone = nil
+			}
+			m.mu.Unlock()
+			m.logger.Warnf("[xray] xray process exited unexpectedly: %v", err)
+			return
+		}
+		m.mu.Unlock()
+	}()
 
 	m.scanWg.Add(1)
 	go func() {
@@ -663,7 +796,9 @@ func (m *Manager) tailXrayLog(path string, done <-chan struct{}) {
 func (m *Manager) stopXray() {
 	m.mu.Lock()
 	cmd := m.cmd
+	done := m.cmdDone
 	m.cmd = nil
+	m.cmdDone = nil
 	m.ready = false
 	if m.logDone != nil {
 		close(m.logDone)
@@ -673,11 +808,13 @@ func (m *Manager) stopXray() {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	done := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(done)
-	}()
+	if done == nil {
+		done = make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(done)
+		}()
+	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case <-done:
@@ -743,16 +880,16 @@ func (m *Manager) testConfig() error {
 	return nil
 }
 
-// queryBalancer asks the running xray (RoutingService) which outbound the
-// balancer currently selects.
-func (m *Manager) queryBalancer() (string, error) {
+// queryBalancerState asks the running xray (RoutingService) for both our
+// manual override target and the observatory-selected principleTarget.
+func (m *Manager) queryBalancerState() (override, principle string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.cfg.XrayBin, "api", "bi", "-json",
 		fmt.Sprintf("--server=127.0.0.1:%d", m.cfg.ApiPort), "balancer")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var res struct {
 		Balancer *struct {
@@ -761,21 +898,57 @@ func (m *Manager) queryBalancer() (string, error) {
 		} `json:"balancer"`
 	}
 	if err := json.Unmarshal(out, &res); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if res.Balancer == nil {
-		return "", fmt.Errorf("unexpected balancer response")
+		return "", "", fmt.Errorf("unexpected balancer response")
 	}
-	if res.Balancer.Override != nil && res.Balancer.Override.Target != "" {
-		return res.Balancer.Override.Target, nil
+	if res.Balancer.Override != nil {
+		override = res.Balancer.Override.Target
 	}
 	if res.Balancer.PrincipleTarget != nil && len(res.Balancer.PrincipleTarget.Tag) > 0 {
-		return res.Balancer.PrincipleTarget.Tag[0], nil
+		principle = res.Balancer.PrincipleTarget.Tag[0]
+	}
+	return override, principle, nil
+}
+
+// queryBalancer asks the running xray (RoutingService) which outbound the
+// balancer currently selects (override if pinned, else principleTarget).
+func (m *Manager) queryBalancer() (string, error) {
+	override, principle, err := m.queryBalancerState()
+	if err != nil {
+		return "", err
+	}
+	if override != "" {
+		return override, nil
+	}
+	if principle != "" {
+		return principle, nil
 	}
 	return "", fmt.Errorf("balancer has no selection")
 }
 
 // ---------- subscription fetching ----------
+
+// dialWithDNSFallback tries the standard dialer first and falls back to public
+// DNS (lookupHost) if system DNS fails (e.g. systemd-resolved not ready at boot
+// or flaky router DNS).
+func dialWithDNSFallback(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	conn, err := d.DialContext(ctx, network, addr)
+	if err == nil {
+		return conn, nil
+	}
+	host, port, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil || net.ParseIP(host) != nil {
+		return nil, err
+	}
+	ip, dnsErr := lookupHost(ctx, host)
+	if dnsErr != nil {
+		return nil, err
+	}
+	return d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+}
 
 func (m *Manager) fetchSubscription(rawURL string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -785,7 +958,14 @@ func (m *Manager) fetchSubscription(rawURL string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", static.USER_AGENT)
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         dialWithDNSFallback,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -970,7 +1150,7 @@ func (m *Manager) ShouldProxy(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	hosts := m.cfg.Hosts
 	if len(hosts) == 0 {
-		hosts = []string{".manhuagui.com", ".hamreus.com"}
+		hosts = []string{".manhuagui.com", ".hamreus.com", ".mhgui.com"}
 	}
 	for _, h := range hosts {
 		h = strings.ToLower(strings.TrimSpace(h))

@@ -118,10 +118,17 @@ func (m *MessageService) GetLatestMessage() (*object.LatestMessage, error) {
 
 // ===
 
+func hasUsableGitHubToken(token string) bool {
+	t := strings.TrimSpace(token)
+	return t != "" && !strings.EqualFold(t, "xxx") && !strings.EqualFold(t, "your-github-token")
+}
+
 func (m *MessageService) getCommentPageCount(token string) (int32, error) {
 	bs, resp, err := m.httpService.HttpGet(static.MESSAGE_ISSUE_API, func(r *http.Request) {
 		r.Header.Set(headers.Accept, static.GITHUB_ACCEPT)
-		r.Header.Set(headers.Authorization, fmt.Sprintf("Bearer %s", token))
+		if hasUsableGitHubToken(token) {
+			r.Header.Set(headers.Authorization, fmt.Sprintf("Bearer %s", token))
+		}
 	})
 	if err != nil {
 		return 0, err
@@ -145,7 +152,9 @@ func (m *MessageService) getMessages(page int32, token string) ([]*object.Messag
 	apiUrl := fmt.Sprintf(static.MESSAGE_COMMENTS_API, page, static.MESSAGE_COMMENTS_PERPAGE /* 100 */)
 	bs, resp, err := m.httpService.HttpGet(apiUrl, func(r *http.Request) {
 		r.Header.Set(headers.Accept, static.GITHUB_ACCEPT)
-		r.Header.Set(headers.Authorization, fmt.Sprintf("Bearer %s", token))
+		if hasUsableGitHubToken(token) {
+			r.Header.Set(headers.Authorization, fmt.Sprintf("Bearer %s", token))
+		}
 	})
 	if err != nil {
 		return nil, err

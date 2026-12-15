@@ -120,12 +120,19 @@ func (m *Manager) discoverImageCDN(force bool) {
 	}
 	m.lastCDNTry = time.Now()
 
+	m.mu.RLock()
+	oldBest := ""
+	if m.cdn != nil {
+		oldBest = m.cdn.Best
+	}
+	m.mu.RUnlock()
+
 	// probes go through whatever node the balancer selects: wait for any
 	// running selection round (which overrides the balancer) to finish
 	m.selectMu.Lock()
 	cdn, err := m.fetchImageCDN()
 	if err == nil {
-		m.probeImageHosts(cdn)
+		m.probeImageHosts(cdn, oldBest)
 	}
 	m.selectMu.Unlock()
 	if err != nil {
@@ -241,27 +248,34 @@ func (m *Manager) fetchImageCDN() (*ImageCDN, error) {
 }
 
 // probeImageHosts measures every host through the current node and picks the
-// best: lowest latency among reachable hosts the site recommends (weight at
-// least a quarter of the max weight), else the lowest latency reachable host.
-func (m *Manager) probeImageHosts(cdn *ImageCDN) {
-	maxW := 0.0
+// best via selectImageHost (with hysteresis to avoid restarting xray on tiny
+// latency jitter).
+func (m *Manager) probeImageHosts(cdn *ImageCDN, currentBest string) {
 	for i := range cdn.Hosts {
 		h := &cdn.Hosts[i]
 		for attempt := 0; attempt < 2 && !h.Reachable; attempt++ {
 			h.Latency, h.Reachable = m.timedGet("https://"+h.Host+"/", 10*time.Second, false)
 		}
+	}
+	cdn.Best = selectImageHost(cdn.Hosts, currentBest)
+}
+
+// selectImageHost picks the best reachable image CDN host. If currentBest is
+// still present, reachable, and in the preferred weight tier (weight >= maxW/4),
+// it is kept unless the fastest host is both >2x faster and >=1000ms faster.
+func selectImageHost(hosts []ImageHost, currentBest string) string {
+	maxW := 0.0
+	reach := make([]ImageHost, 0, len(hosts))
+	for _, h := range hosts {
 		if h.Weight > maxW {
 			maxW = h.Weight
 		}
-	}
-	reach := make([]ImageHost, 0, len(cdn.Hosts))
-	for _, h := range cdn.Hosts {
 		if h.Reachable {
 			reach = append(reach, h)
 		}
 	}
 	if len(reach) == 0 {
-		return
+		return ""
 	}
 	sort.Slice(reach, func(i, j int) bool {
 		pi, pj := reach[i].Weight >= maxW/4, reach[j].Weight >= maxW/4
@@ -270,7 +284,19 @@ func (m *Manager) probeImageHosts(cdn *ImageCDN) {
 		}
 		return reach[i].Latency < reach[j].Latency
 	})
-	cdn.Best = reach[0].Host
+	fastest := reach[0]
+	if currentBest != "" && currentBest != fastest.Host {
+		for _, h := range reach {
+			if h.Host == currentBest {
+				sameTier := (h.Weight >= maxW/4) == (fastest.Weight >= maxW/4)
+				if sameTier && !(fastest.Latency*2 < h.Latency && h.Latency-fastest.Latency >= 1000) {
+					return currentBest
+				}
+				break
+			}
+		}
+	}
+	return fastest.Host
 }
 
 // fetchText GETs a page through the local proxy with browser headers.
